@@ -48,7 +48,7 @@ macOS doesn't estimate time left for accessories, so Bluetooth Battery learns it
 
 macOS keeps every Bluetooth accessory that reports a battery as a power source, the same list `pmset -g accps` prints. Bluetooth Battery reads that list through IOKit.
 
-Some headsets, such as the Yealink BH76, are connected for audio but never send their level to macOS that way. Many of them offer the standard Battery service over Bluetooth LE as well, so for a connected device that macOS has no level for, Bluetooth Battery looks for it over Bluetooth LE and reads it there. It only connects to your own connected devices, recognised by name or by their Bluetooth address, never to other people's. This is why it asks for Bluetooth access the first time; say no, and everything else still works. Such headsets don't say whether they're charging.
+Some headsets, such as the Yealink BH76, are connected for audio but never send their level to macOS that way. Many of them offer the standard Battery service over Bluetooth LE as well, so for a connected device that macOS has no level for, Bluetooth Battery looks for it over Bluetooth LE and reads it there. It only does this for your own connected headsets and headphones, recognised by name or by their Bluetooth address, never other people's devices, and never a keyboard, mouse or other input device. This is why it asks for Bluetooth access the first time; say no, and everything else still works. Such headsets don't say whether they're charging.
 
 Devices that report a battery neither way can't be shown.
 

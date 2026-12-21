@@ -195,11 +195,14 @@ final class LEBatteries: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         lookupQueue.async {
             var next: [String: Wanted] = [:]
             for d in IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [] where d.isConnected() {
-                guard let name = d.name, !known.contains(name), let address = d.addressString else { continue }
+                // Headsets and headphones only. A keyboard or mouse can briefly drop out of macOS's
+                // battery list while it reconnects; connecting to it then would take it away from
+                // macOS and stop it working, so input devices are never touched.
+                guard d.deviceClassMajor == kBluetoothDeviceClassMajorAudio,
+                      let name = d.name, !known.contains(name), let address = d.addressString else { continue }
                 let bytes = address.split(whereSeparator: { $0 == "-" || $0 == ":" }).compactMap { UInt8($0, radix: 16) }
-                let audio = d.deviceClassMajor == kBluetoothDeviceClassMajorAudio
                 next[name] = Wanted(name: name, addressTail: Array(bytes.suffix(3)),
-                                    kind: Kind.detect(name: name, category: audio ? "headphones" : nil, vendor: nil, product: nil))
+                                    kind: Kind.detect(name: name, category: "headphones", vendor: nil, product: nil))
             }
             DispatchQueue.main.async { self.apply(next) }
         }
@@ -246,6 +249,11 @@ final class LEBatteries: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData ad: [String: Any], rssi: NSNumber) {
         guard links[p.identifier] == nil else { return }
+        // Never anything that offers itself as a keyboard, mouse or other input device (HID over GATT)
+        let services = (ad[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? [])
+            + (ad[CBAdvertisementDataSolicitedServiceUUIDsKey] as? [CBUUID] ?? [])
+        if services.contains(CBUUID(string: "1812")) { return }
+        if let appearance = ad["kCBAdvDataAppearance"] as? Int, (0x03C0...0x03CF).contains(appearance) { return }
         let advName = p.name ?? ad[CBAdvertisementDataLocalNameKey] as? String
         let maker = [UInt8](ad[CBAdvertisementDataManufacturerDataKey] as? Data ?? Data())
         let linked = Set(links.values.map(\.name))
