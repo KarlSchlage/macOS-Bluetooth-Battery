@@ -13,7 +13,7 @@ The menu bar shows a small symbol for the device and its charge, for example ⌨
 
 Click it to see every connected device that reports a battery, lowest first:
 
-- Each device has its symbol, its charge, and under its name the time left: **Charging · full in about 40 min**, **About 3 h of use left** or **About 12 days left**. While it's still learning how fast a device drains, the line stays empty.
+- Each device has its symbol, its charge, and under its name the time left: **Charging · full in about 40 min**, **About 3 h of use left** or **About 12 days left**. While it's still learning how fast a device drains, it says **Estimating time left…**; slow-draining keyboards and mice can take a few days of use.
 - AirPods show each earbud and the case: `L 34 % · R 41 % · Case 56 %`
 - The device shown in the menu bar is marked. **Click a device** to keep it in the menu bar instead of the lowest one (it gets a pin); click it again, or choose **Show Lowest Charge in Menu Bar**, to go back.
 - **Open at Login** is on from the first launch; untick it in the menu.

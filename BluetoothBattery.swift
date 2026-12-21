@@ -408,7 +408,7 @@ func duration(_ s: TimeInterval) -> String {
 }
 
 /// The line under a device's name: what it's doing and, when we can tell, how long it has left.
-/// nil while it's still learning: "Estimating…" on every row says nothing.
+/// While it's still learning it says so, so the row doesn't look like the time went missing.
 func statusLine(_ d: Device) -> String? {
     let est = LevelTracker.shared.estimate(d)
     if d.charging {
@@ -421,7 +421,7 @@ func statusLine(_ d: Device) -> String? {
     case .daysLeft(let days)?:
         if days < 1.5 { return "About \(duration(days * 86400)) left" }
         return "About \(Int(days.rounded())) days left"
-    default: return d.isLow ? "Low battery" : nil
+    default: return d.isLow ? "Low battery · estimating time left…" : "Estimating time left…"
     }
 }
 
