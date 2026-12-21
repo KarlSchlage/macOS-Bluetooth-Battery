@@ -8,7 +8,7 @@ rm -rf build && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp icon/AppIcon.icns "$APP/Contents/Resources/"
 
 swiftc -O BluetoothBattery.swift -o "$APP/Contents/MacOS/BluetoothBattery" \
-  -framework Cocoa -framework IOKit -framework ServiceManagement
+  -framework Cocoa -framework IOKit -framework ServiceManagement -framework IOBluetooth -framework CoreBluetooth
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -18,10 +18,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>local.bluetoothbattery</string>
   <key>CFBundleExecutable</key><string>BluetoothBattery</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.1</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>Bluetooth Battery reads the battery level of headsets that macOS doesn't show it for.</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST

@@ -1,4 +1,6 @@
 import Cocoa
+import CoreBluetooth
+import IOBluetooth
 import IOKit.ps
 import ServiceManagement
 import SwiftUI
@@ -159,6 +161,125 @@ enum PowerSources {
                       percent: percent(d), charging: onPower(d), charged: d[kIOPSIsChargedKey] as? Bool ?? false,
                       lowLevel: d["Low Warn Level"] as? Int ?? 20,
                       minutesToFull: toFull.flatMap { $0 > 0 ? $0 : nil })
+    }
+}
+
+/// Headsets that macOS doesn't report a battery for, read over Bluetooth LE instead.
+///
+/// Some headsets (Yealink's BH76, for one) are connected as classic Bluetooth audio but never send
+/// their level over it. They do advertise the standard Battery service over Bluetooth LE alongside.
+/// This connects only to an LE advertiser that belongs to one of your own connected devices: same
+/// name, or the end of that device's Bluetooth address in its advertisement. Their LE identity
+/// changes now and then, so they are matched afresh each time.
+final class LEBatteries: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    static let shared = LEBatteries()
+    var onChange: (() -> Void)?
+
+    private struct Wanted { let name: String; let addressTail: [UInt8]; let kind: Kind }
+    private let batteryService = CBUUID(string: "180F"), batteryLevel = CBUUID(string: "2A19")
+    private var central: CBCentralManager?
+    private var wanted: [String: Wanted] = [:]                     // by name
+    private var levels: [String: Int] = [:]                        // by name
+    private var links: [UUID: (peripheral: CBPeripheral, name: String)] = [:]
+    private var lastTry: [String: Date] = [:]
+
+    /// Classic devices that are connected but missing from macOS's own list (`known`).
+    func update(known: Set<String>) {
+        // The first call asks for Bluetooth access once; if it was turned down, stay out of the way.
+        guard CBManager.authorization != .denied, CBManager.authorization != .restricted else { return }
+        let connected = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [])
+            .filter { $0.isConnected() && !known.contains($0.name ?? "") }
+        var next: [String: Wanted] = [:]
+        for d in connected {
+            guard let name = d.name, let address = d.addressString else { continue }
+            let bytes = address.split(whereSeparator: { $0 == "-" || $0 == ":" }).compactMap { UInt8($0, radix: 16) }
+            let audio = d.deviceClassMajor == kBluetoothDeviceClassMajorAudio
+            next[name] = Wanted(name: name, addressTail: Array(bytes.suffix(3)),
+                                kind: Kind.detect(name: name, category: audio ? "headphones" : nil, vendor: nil, product: nil))
+        }
+        wanted = next
+        levels = levels.filter { next[$0.key] != nil }
+        for (id, link) in links where next[link.name] == nil {
+            central?.cancelPeripheralConnection(link.peripheral)
+            links[id] = nil
+        }
+        if wanted.isEmpty { central?.stopScan(); return }
+        if central == nil { central = CBCentralManager(delegate: self, queue: nil) } else { scanIfNeeded() }
+    }
+
+    func devices() -> [Device] {
+        levels.compactMap { name, percent in
+            guard let w = wanted[name] else { return nil }
+            return Device(id: "\(name)#le", name: name, kind: w.kind, percent: percent,
+                          charging: false, charged: false, lowLevel: 20, minutesToFull: nil)
+        }
+    }
+
+    private func scanIfNeeded() {
+        guard let central, central.state == .poweredOn else { return }
+        let linked = Set(links.values.map(\.name))
+        if wanted.keys.allSatisfy(linked.contains) { central.stopScan() }
+        else if !central.isScanning { central.scanForPeripherals(withServices: [batteryService]) }
+    }
+
+    /// Whether `bytes` holds `part` somewhere (the maker data after its 2-byte company ID).
+    private func contains(_ bytes: ArraySlice<UInt8>, _ part: [UInt8]) -> Bool {
+        guard part.count == 3, bytes.count >= 3 else { return false }
+        let b = Array(bytes)
+        return (0...(b.count - 3)).contains { Array(b[$0..<$0 + 3]) == part }
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) { scanIfNeeded() }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
+                        advertisementData ad: [String: Any], rssi: NSNumber) {
+        guard links[p.identifier] == nil else { return }
+        let advName = p.name ?? ad[CBAdvertisementDataLocalNameKey] as? String
+        let maker = [UInt8](ad[CBAdvertisementDataManufacturerDataKey] as? Data ?? Data())
+        let linked = Set(links.values.map(\.name))
+        guard let match = wanted.values.first(where: { w in
+            !linked.contains(w.name) && (advName == w.name || contains(maker.dropFirst(2), w.addressTail))
+        }) else { return }
+        // a device that keeps hanging up gets a minute's rest between tries
+        if let t = lastTry[match.name], Date().timeIntervalSince(t) < 60 { return }
+        lastTry[match.name] = Date()
+        links[p.identifier] = (p, match.name)
+        p.delegate = self
+        central.connect(p)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        p.discoverServices([batteryService])
+        scanIfNeeded()
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        links[p.identifier] = nil
+        scanIfNeeded()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        links[p.identifier] = nil   // the last level stays until the headset itself goes away
+        scanIfNeeded()
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        for s in p.services ?? [] where s.uuid == batteryService { p.discoverCharacteristics([batteryLevel], for: s) }
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        for c in s.characteristics ?? [] where c.uuid == batteryLevel {
+            p.readValue(for: c)
+            if c.properties.contains(.notify) { p.setNotifyValue(true, for: c) }   // live updates while connected
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        guard c.uuid == batteryLevel, let v = c.value?.first, v <= 100, let name = links[p.identifier]?.name else { return }
+        if levels[name] != Int(v) {
+            levels[name] = Int(v)
+            onChange?()
+        }
     }
 }
 
@@ -385,6 +506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.button?.imagePosition = .imageLeading
         menu.delegate = self
         item.menu = menu
+        LEBatteries.shared.onChange = { [weak self] in self?.refresh() }
 
         // macOS calls this whenever a power source changes: a level, charging, a device coming or going
         let ctx = Unmanaged.passUnretained(self).toOpaque()
@@ -411,7 +533,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func refresh() {
-        devices = PowerSources.accessories()
+        let fromMacOS = PowerSources.accessories()
+        LEBatteries.shared.update(known: Set(fromMacOS.map(\.name)))
+        devices = fromMacOS + LEBatteries.shared.devices()
         LevelTracker.shared.record(devices)
         updateButton()
     }
@@ -532,7 +656,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 // --dump prints what the app sees, for checking from a terminal
 if CommandLine.arguments.contains("--dump") {
-    let devices = PowerSources.accessories()
+    // give Bluetooth LE a few seconds to find and read headsets
+    LEBatteries.shared.update(known: Set(PowerSources.accessories().map(\.name)))
+    RunLoop.current.run(until: Date().addingTimeInterval(8))
+    let devices = PowerSources.accessories() + LEBatteries.shared.devices()
     let pick = menuBarDevice(devices, pinned: nil)
     for d in devices {
         let parts = d.parts.map { "\($0.label) \($0.percent)%" } + (d.batteryCase.map { ["Case \($0.percent)%"] } ?? [])
