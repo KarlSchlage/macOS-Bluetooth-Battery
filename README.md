@@ -1,0 +1,46 @@
+# Bluetooth Battery
+
+A menu bar app for the batteries in your Bluetooth accessories: AirPods, keyboards, mice, trackpads, game controllers.
+
+The menu bar shows a small symbol for the device and its charge, for example ⌨︎ `40 %`:
+
+- By default it's the device with the **lowest charge**.
+- If that device is charging (AirPods in their case, a keyboard on its cable), it moves on to the next lowest.
+- If everything is charging, it shows the lowest one with a ⚡︎.
+- At the level where macOS itself warns (usually 20 %), the number turns red.
+
+Click it to see every connected device that reports a battery, lowest first:
+
+- AirPods show each earbud and the case: `L 34 % · R 41 % · Case 56 %`
+- Under each device: **Charging · full in about 40 min**, **About 3 h of use left**, **About 12 days left**, or **Estimating time left…** while it's still learning.
+- **Show in Menu Bar** lets you pin one device instead of the lowest.
+- **Open at Login** is on from the first launch; untick it in the menu.
+
+## How the time left works
+
+macOS doesn't estimate time left for accessories, so Bluetooth Battery learns it. Every minute it notes each device's level, and from the moments the level drops it works out how fast that device drains.
+
+- Only **use time** counts: time while the Mac is awake and the device is connected. A night asleep or a week in a drawer doesn't make a mouse look like it lasts forever.
+- Short times are shown as use time (*About 3 h of use left*). Longer ones are turned into days at your usual use, from how much of the day the device has been in use (*About 12 days left*).
+- It needs a drop of at least 2 % and half an hour of use before it guesses. A slow-draining mouse can take a day or two before it shows a time.
+- A charge, or a level that goes up, starts the learning over.
+- While charging it uses macOS's own time to full when the device reports one, otherwise how fast the level rises.
+
+## Where the levels come from
+
+macOS keeps every Bluetooth accessory that reports a battery as a power source, the same list `pmset -g accps` prints. Bluetooth Battery reads that list through IOKit, so it needs no Bluetooth permission and doesn't talk to the devices. Devices that never report a battery to macOS (many headsets) can't be shown.
+
+## Build it yourself
+
+Needs Apple's developer tools (`xcode-select --install`). Then:
+
+```bash
+./build.sh                 # build, install to ~/Applications and start
+./build.sh --no-install    # just build into build/
+```
+
+To see what the app sees from a terminal:
+
+```bash
+~/Applications/"Bluetooth Battery.app"/Contents/MacOS/BluetoothBattery --dump
+```
