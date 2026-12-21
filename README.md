@@ -1,5 +1,7 @@
 # Bluetooth Battery
 
+<img src="icon/AppIcon.png" width="128" alt="">
+
 A menu bar app for the batteries in your Bluetooth accessories: AirPods, keyboards, mice, trackpads, game controllers.
 
 The menu bar shows a small symbol for the device and its charge, for example ⌨︎ `40 %`:
@@ -15,6 +17,16 @@ Click it to see every connected device that reports a battery, lowest first:
 - Under each device: **Charging · full in about 40 min**, **About 3 h of use left**, **About 12 days left**, or **Estimating time left…** while it's still learning.
 - **Show in Menu Bar** lets you pin one device instead of the lowest.
 - **Open at Login** is on from the first launch; untick it in the menu.
+
+## Install
+
+1. **[Download Bluetooth-Battery.dmg](https://github.com/KarlSchlage/macOS-Bluetooth-Battery/releases/latest/download/Bluetooth-Battery.dmg)** (or see [all releases](https://github.com/KarlSchlage/macOS-Bluetooth-Battery/releases))
+2. Open it and drag **Bluetooth Battery** onto **Applications**.
+3. Open Bluetooth Battery from Applications. The first time, macOS may say it can't verify the app (it isn't from the App Store): go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
+
+It starts automatically at login; untick **Open at Login** in its menu to stop that. Needs macOS 13 or later.
+
+Tip: hold ⌘ and drag the icon to move it.
 
 ## How the time left works
 
@@ -37,6 +49,7 @@ Needs Apple's developer tools (`xcode-select --install`). Then:
 ```bash
 ./build.sh                 # build, install to ~/Applications and start
 ./build.sh --no-install    # just build into build/
+./make-dmg.sh              # build dist/Bluetooth-Battery.dmg
 ```
 
 To see what the app sees from a terminal:
