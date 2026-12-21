@@ -3,7 +3,6 @@ import CoreBluetooth
 import IOBluetooth
 import IOKit.ps
 import ServiceManagement
-import SwiftUI
 
 // MARK: - Devices
 
@@ -183,26 +182,39 @@ final class LEBatteries: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var links: [UUID: (peripheral: CBPeripheral, name: String)] = [:]
     private var lastTry: [String: Date] = [:]
 
+    private let lookupQueue = DispatchQueue(label: "BluetoothBattery.pairedDevices")
+    private var lookingUp = false
+
     /// Classic devices that are connected but missing from macOS's own list (`known`).
+    /// Asking IOBluetooth for paired devices can block for minutes on the main thread (it waits on
+    /// Bluetooth internals that need it), so the lookup runs in the background.
     func update(known: Set<String>) {
         // The first call asks for Bluetooth access once; if it was turned down, stay out of the way.
-        guard CBManager.authorization != .denied, CBManager.authorization != .restricted else { return }
-        let connected = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [])
-            .filter { $0.isConnected() && !known.contains($0.name ?? "") }
-        var next: [String: Wanted] = [:]
-        for d in connected {
-            guard let name = d.name, let address = d.addressString else { continue }
-            let bytes = address.split(whereSeparator: { $0 == "-" || $0 == ":" }).compactMap { UInt8($0, radix: 16) }
-            let audio = d.deviceClassMajor == kBluetoothDeviceClassMajorAudio
-            next[name] = Wanted(name: name, addressTail: Array(bytes.suffix(3)),
-                                kind: Kind.detect(name: name, category: audio ? "headphones" : nil, vendor: nil, product: nil))
+        guard CBManager.authorization != .denied, CBManager.authorization != .restricted, !lookingUp else { return }
+        lookingUp = true
+        lookupQueue.async {
+            var next: [String: Wanted] = [:]
+            for d in IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [] where d.isConnected() {
+                guard let name = d.name, !known.contains(name), let address = d.addressString else { continue }
+                let bytes = address.split(whereSeparator: { $0 == "-" || $0 == ":" }).compactMap { UInt8($0, radix: 16) }
+                let audio = d.deviceClassMajor == kBluetoothDeviceClassMajorAudio
+                next[name] = Wanted(name: name, addressTail: Array(bytes.suffix(3)),
+                                    kind: Kind.detect(name: name, category: audio ? "headphones" : nil, vendor: nil, product: nil))
+            }
+            DispatchQueue.main.async { self.apply(next) }
         }
+    }
+
+    private func apply(_ next: [String: Wanted]) {
+        lookingUp = false
         wanted = next
+        let before = levels.count
         levels = levels.filter { next[$0.key] != nil }
         for (id, link) in links where next[link.name] == nil {
             central?.cancelPeripheralConnection(link.peripheral)
             links[id] = nil
         }
+        if levels.count != before { onChange?() }   // a headset went away
         if wanted.isEmpty { central?.stopScan(); return }
         if central == nil { central = CBCentralManager(delegate: self, queue: nil) } else { scanIfNeeded() }
     }
@@ -388,7 +400,8 @@ func duration(_ s: TimeInterval) -> String {
 }
 
 /// The line under a device's name: what it's doing and, when we can tell, how long it has left.
-func statusLine(_ d: Device) -> String {
+/// nil while it's still learning: "Estimating…" on every row says nothing.
+func statusLine(_ d: Device) -> String? {
     let est = LevelTracker.shared.estimate(d)
     if d.charging {
         if d.charged || d.percent >= 100 { return "Charged" }
@@ -400,7 +413,7 @@ func statusLine(_ d: Device) -> String {
     case .daysLeft(let days)?:
         if days < 1.5 { return "About \(duration(days * 86400)) left" }
         return "About \(Int(days.rounded())) days left"
-    default: return d.isLow ? "Low battery" : "Estimating time left…"
+    default: return d.isLow ? "Low battery" : nil
     }
 }
 
@@ -409,82 +422,217 @@ func statusLine(_ d: Device) -> String {
 /// "40 %" or "40%", as the Mac's region writes it
 func pct(_ p: Int) -> String { (Double(p) / 100).formatted(.percent) }
 
-/// A battery like the macOS one: red when low, green while charging.
-struct BatteryGlyph: View {
-    let percent: Int
-    let charging: Bool
-    let low: Bool
+/// How a row relates to the menu bar: shown there automatically, pinned there, or neither.
+enum MenuBarRole { case none, lowest, pinned }
 
-    var body: some View {
-        HStack(spacing: 1) {
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 3.5).strokeBorder(Color.primary.opacity(0.4), lineWidth: 1)
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(charging ? Color.green : low ? Color.red : Color.primary)
-                    .frame(width: max(2, 19 * CGFloat(min(100, max(0, percent))) / 100))
-                    .padding(2)
-            }
-            .frame(width: 25, height: 12)
-            RoundedRectangle(cornerRadius: 1).fill(Color.primary.opacity(0.4)).frame(width: 1.5, height: 4)
+/// The device symbol in a soft circle, like the icons in Control Center. A template image, so the
+/// menu tints it for light, dark and highlighted rows itself.
+func deviceIcon(_ kind: Kind) -> NSImage {
+    let size = NSSize(width: 26, height: 26)
+    let symbol = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+    let img = NSImage(size: size, flipped: false) { rect in
+        NSColor.black.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.25 : 0.1).setFill()
+        NSBezierPath(ovalIn: rect).fill()
+        if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+            NSColor.black.setStroke()
+            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5)); ring.lineWidth = 1; ring.stroke()
         }
-        .overlay(alignment: .center) {
-            if charging {
-                Image(systemName: "bolt.fill").font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(.white).shadow(color: .black.opacity(0.35), radius: 0.5).offset(x: -1)
-            }
+        if let symbol {
+            let s = symbol.size
+            symbol.draw(in: NSRect(x: (rect.width - s.width) / 2, y: (rect.height - s.height) / 2, width: s.width, height: s.height))
         }
-        .accessibilityHidden(true)
+        return true
     }
+    img.isTemplate = true
+    return img
 }
 
-struct DeviceRow: View {
-    let device: Device
-    let status: String
+/// The line under a device's name: AirPods parts, then status. nil when there's nothing to say.
+func detailLine(_ d: Device) -> String? {
+    var bits = d.parts.map { "\($0.label) \(pct($0.percent))" }
+    if let c = d.batteryCase { bits.append("Case \(pct(c.percent))" + (c.charging ? " ⚡︎" : "")) }
+    var lines = bits.isEmpty ? [] : [bits.joined(separator: " · ")]
+    if let status = statusLine(d) { lines.append(status) }
+    return lines.isEmpty ? nil : lines.joined(separator: "\n")
+}
 
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: device.kind.symbol)
-                .font(.system(size: 14))
-                .frame(width: 28, height: 28)
-                .background(Circle().fill(Color.primary.opacity(0.09)))
-            VStack(alignment: .leading, spacing: 1) {
-                Text(device.name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
-                if !device.parts.isEmpty || device.batteryCase != nil {
-                    Text(partsLine).font(.system(size: 11).monospacedDigit()).lineLimit(1).foregroundStyle(.secondary)
+/// Fills a standard menu item for a device. Standard items get the highlight, the keyboard and
+/// VoiceOver from macOS for free; custom views in a menu get none of them.
+func configure(_ i: NSMenuItem, _ d: Device, role: MenuBarRole) {
+    i.image = deviceIcon(d.kind)
+    // macOS 27 hides menu item images unless asked; here the icon says what the device is
+    if #available(macOS 27.0, *) { i.preferredImageVisibility = .visible }
+    i.title = d.name
+    // the checkmark column says which device the menu bar shows: a pin if you chose it
+    i.onStateImage = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "pinned to the menu bar")
+    i.mixedStateImage = NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: "shown in the menu bar")
+    i.state = role == .pinned ? .on : role == .lowest ? .mixed : .off
+    let detail = detailLine(d)
+    if #available(macOS 14.0, *) {
+        i.subtitle = detail
+        i.badge = NSMenuItemBadge(string: pct(d.percent) + (d.charging ? " ⚡︎" : ""))
+    } else {
+        i.title = "\(d.name)  \(pct(d.percent))" + (d.charging ? " ⚡︎" : "")
+        i.toolTip = detail
+    }
+    var spoken = ["\(d.name), \(d.percent) percent"]
+    if d.charging { spoken.append("charging") }
+    if let detail { spoken.append(detail.replacingOccurrences(of: "\n", with: ". ")) }
+    i.setAccessibilityLabel(spoken.joined(separator: ". "))
+}
+
+// MARK: - Updates
+
+struct Release { let version: String; let notes: String; let dmgURL: URL; let pageURL: URL }
+
+/// Checks GitHub Releases for a newer Bluetooth Battery and installs it in place.
+/// The same updater as Battery Time's.
+enum Updater {
+    static let repo = "KarlSchlage/macOS-Bluetooth-Battery"
+    static let assetName = "Bluetooth-Battery.dmg"
+    static let appName = "Bluetooth Battery"
+    static let bundleID = "local.bluetoothbattery"
+
+    static var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
+    /// true when `a` is a higher version than `b` ("1.10" > "1.9", "1.1.1" > "1.1")
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+
+    /// Fetches the latest release. Calls back on the main queue with a release (nil when up to date) or an error.
+    static func check(_ done: @escaping (Result<Release?, Error>) -> Void) {
+        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("BluetoothBattery/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 20
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            let result: Result<Release?, Error>
+            if let err { result = .failure(err) }
+            else if let data, (resp as? HTTPURLResponse)?.statusCode == 200,
+                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                    let tag = json["tag_name"] as? String,
+                    let page = (json["html_url"] as? String).flatMap(URL.init(string:)) {
+                let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                let assets = json["assets"] as? [[String: Any]] ?? []
+                let dmg = assets.first { $0["name"] as? String == assetName }?["browser_download_url"] as? String
+                if isNewer(version, than: currentVersion), let dmg, let url = URL(string: dmg) {
+                    result = .success(Release(version: version, notes: json["body"] as? String ?? "", dmgURL: url, pageURL: page))
+                } else {
+                    result = .success(nil)
                 }
-                Text(status).font(.system(size: 11)).lineLimit(1).foregroundStyle(device.isLow ? Color.red : .secondary)
+            } else {
+                result = .failure(fail("GitHub didn't return the latest release."))
             }
-            .layoutPriority(1)
-            Spacer(minLength: 12)
-            Text(pct(device.percent))
-                .font(.system(size: 13).monospacedDigit())
-                .foregroundStyle(device.isLow ? Color.red : .primary)
-            BatteryGlyph(percent: device.percent, charging: device.charging, low: device.isLow)
+            DispatchQueue.main.async { done(result) }
+        }.resume()
+    }
+
+    static func fail(_ message: String) -> NSError {
+        NSError(domain: "Updater", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    @discardableResult
+    static func run(_ tool: String, _ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return -1 }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+
+    /// Downloads the release DMG and replaces the app at `appPath` with the one inside it.
+    /// Runs the work in the background and calls back on the main queue (nil error = installed).
+    static func install(_ release: Release, over appPath: String = Bundle.main.bundlePath, _ done: @escaping (Error?) -> Void) {
+        URLSession.shared.downloadTask(with: release.dmgURL) { file, resp, err in
+            // report only after the disk image is ejected and temp files are gone
+            let error = replace(appPath, with: release, download: file, resp, err)
+            DispatchQueue.main.async { done(error) }
+        }.resume()
+    }
+
+    private static func replace(_ appPath: String, with release: Release, download file: URL?, _ resp: URLResponse?, _ err: Error?) -> Error? {
+        guard let file, err == nil, (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            return err ?? fail("The download didn't complete.")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 5)
-        .frame(width: 350, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(device.name), \(device.percent) percent. \(partsLine.isEmpty ? "" : partsLine + ". ")\(status)")
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("BluetoothBatteryUpdate-\(UUID().uuidString)")
+        let dmg = work.appendingPathComponent(assetName), mount = work.appendingPathComponent("mnt")
+        defer { try? fm.removeItem(at: work) }
+        do {
+            try fm.createDirectory(at: mount, withIntermediateDirectories: true)
+            try fm.moveItem(at: file, to: dmg)
+        } catch { return error }
+
+        guard run("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-noautoopen", "-readonly", "-mountpoint", mount.path]) == 0 else {
+            return fail("The downloaded disk image couldn't be opened.")
+        }
+        defer { run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+
+        // Make sure it's really Bluetooth Battery, the expected version, and intact
+        let newApp = mount.appendingPathComponent("\(appName).app")
+        let info = NSDictionary(contentsOf: newApp.appendingPathComponent("Contents/Info.plist"))
+        guard info?["CFBundleIdentifier"] as? String == bundleID,
+              info?["CFBundleShortVersionString"] as? String == release.version,
+              run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path]) == 0 else {
+            return fail("The downloaded app didn't pass its checks, so nothing was changed.")
+        }
+
+        // Copy next to the current app, then swap it in
+        let target = URL(fileURLWithPath: appPath)
+        let staged = target.deletingLastPathComponent().appendingPathComponent(".\(appName) update.app")
+        try? fm.removeItem(at: staged)
+        if run("/usr/bin/ditto", [newApp.path, staged.path]) == 0 {
+            do {
+                _ = try fm.replaceItemAt(target, withItemAt: staged)
+                return nil
+            } catch {
+                try? fm.removeItem(at: staged)
+            }
+        }
+        // Folder not writable by this user (e.g. /Applications for a standard user): ask for an admin password
+        let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let shell = "/bin/rm -rf \(q(staged.path)) && /usr/bin/ditto \(q(newApp.path)) \(q(staged.path)) && "
+                  + "/bin/rm -rf \(q(target.path)) && /bin/mv \(q(staged.path)) \(q(target.path))"
+        let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        var adminErr: NSDictionary?
+        DispatchQueue.main.sync {
+            _ = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges")?.executeAndReturnError(&adminErr)
+        }
+        return adminErr == nil ? nil : fail("\(appName) couldn't replace itself in \(target.deletingLastPathComponent().path).")
     }
 
-    private var partsLine: String {
-        var bits = device.parts.map { "\($0.label) \(pct($0.percent))" }
-        if let c = device.batteryCase { bits.append("Case \(pct(c.percent))" + (c.charging ? " ⚡︎" : "")) }
-        return bits.joined(separator: " · ")
+    /// Starts the (new) app at `appPath` once this process has quit.
+    static func relaunch(_ appPath: String = Bundle.main.bundlePath) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "while /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"", appPath]
+        try? p.run()
+        NSApp.terminate(nil)
     }
-}
 
-final class HostedRow: NSView {
-    init<V: View>(_ view: V) {
-        let host = NSHostingView(rootView: view)
-        let size = host.fittingSize
-        super.init(frame: NSRect(origin: .zero, size: size))
-        host.frame = bounds
-        host.autoresizingMask = [.width, .height]
-        addSubview(host)
+    /// Release notes as plain text: the "What's new" part, without Markdown.
+    static func plainNotes(_ md: String) -> String {
+        var lines = md.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        if let i = lines.firstIndex(where: { $0.hasPrefix("## What") }) { lines = Array(lines[(i + 1)...]) }
+        return lines.map { line -> String in
+            var l = line.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            if l.hasPrefix("- ") { l = "• " + l.dropFirst(2) }
+            while l.hasPrefix("#") { l.removeFirst() }
+            return l.trimmingCharacters(in: .whitespaces)
+        }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    required init?(coder: NSCoder) { nil }
 }
 
 // MARK: - App
@@ -493,8 +641,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     var runLoopSource: CFRunLoopSource?
-    var timer: Timer?
+    var timers: [Timer] = []
     var devices: [Device] = []
+    var menuIsOpen = false
+
+    // Updates
+    var availableUpdate: Release?
+    var installing = false
+    var checksAutomatically: Bool {
+        get { UserDefaults.standard.object(forKey: "autoUpdateCheck") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "autoUpdateCheck") }
+    }
 
     var pinned: String? {
         get { UserDefaults.standard.string(forKey: "pinnedDevice") }
@@ -508,17 +665,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         LEBatteries.shared.onChange = { [weak self] in self?.refresh() }
 
-        // macOS calls this whenever a power source changes: a level, charging, a device coming or going
+        // macOS calls this whenever a power source changes: a level, charging, a device coming or going.
+        // Common modes, so it also arrives while the menu is open.
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         if let src = IOPSNotificationCreateRunLoopSource({ ctx in
             guard let ctx else { return }
             Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue().refresh()
         }, ctx)?.takeRetainedValue() {
             runLoopSource = src
-            CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         }
         // and a regular look, which is also what counts use time
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refresh() }
+        every(60) { [weak self] in self?.refresh() }
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 LevelTracker.shared.pause()
@@ -530,6 +688,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try? SMAppService.mainApp.register()   // on by default; untick Open at Login in the menu
         }
         refresh()
+
+        // Look for updates shortly after launch, then once a day
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self.autoCheckForUpdates() }
+        every(3600) { [weak self] in self?.autoCheckForUpdates() }
+    }
+
+    private func every(_ seconds: TimeInterval, _ block: @escaping () -> Void) {
+        let t = Timer(timeInterval: seconds, repeats: true) { _ in block() }
+        RunLoop.main.add(t, forMode: .common)
+        timers.append(t)
+    }
+
+    /// Opening the app again (Finder, Spotlight) opens its menu, so it's never out of reach.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        item.button?.performClick(nil)
+        return true
     }
 
     func refresh() {
@@ -538,11 +712,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         devices = fromMacOS + LEBatteries.shared.devices()
         LevelTracker.shared.record(devices)
         updateButton()
+        if menuIsOpen { updateOpenMenu() }
     }
 
     func updateButton() {
         guard let button = item.button else { return }
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        let badge = availableUpdate != nil && !installing
         guard let d = menuBarDevice(devices, pinned: pinned) else {
             let img = NSImage(systemSymbolName: Kind.other.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
             img?.isTemplate = true
@@ -567,14 +743,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             title.append(NSAttributedString(string: " "))
             title.append(NSAttributedString(attachment: a))
         }
+        // a small dot when an update is waiting, like the badge on the menu item inside
+        if badge {
+            title.append(NSAttributedString(string: " •", attributes: [.font: font, .foregroundColor: NSColor.controlAccentColor]))
+        }
         button.attributedTitle = title
-        button.setAccessibilityLabel("\(d.name), \(d.percent) percent\(d.charging ? ", charging" : "")")
+        button.setAccessibilityLabel("\(d.name), \(d.percent) percent\(d.charging ? ", charging" : "")"
+                                     + (badge ? ". Update available" : ""))
     }
 
     // MARK: Menu
 
+    /// Lowest first, charging ones after the ones you're running down.
+    private var sortedDevices: [Device] {
+        devices.sorted { ($0.charging ? 1 : 0, $0.percent, $0.name) < ($1.charging ? 1 : 0, $1.percent, $1.name) }
+    }
+
+    private func role(of d: Device) -> MenuBarRole {
+        guard menuBarDevice(devices, pinned: pinned)?.id == d.id else { return .none }
+        return pinned == d.id ? .pinned : .lowest
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { menuIsOpen = true }
+    func menuDidClose(_ menu: NSMenu) { menuIsOpen = false }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         refresh()
+        build(menu)
+    }
+
+    /// While the menu is open: update rows in place, or rebuild if devices came or went.
+    private func updateOpenMenu() {
+        let ids = sortedDevices.map(\.id)
+        guard ids == menu.items.compactMap({ $0.representedObject as? String }) else { return build(menu) }
+        for i in menu.items {
+            guard let id = i.representedObject as? String, let d = devices.first(where: { $0.id == id }) else { continue }
+            configure(i, d, role: role(of: d))
+        }
+    }
+
+    private func build(_ menu: NSMenu) {
         menu.removeAllItems()
 
         if #available(macOS 14.0, *) {
@@ -590,35 +798,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             i.isEnabled = false
             menu.addItem(i)
         } else {
-            // lowest first, charging ones after the ones you're running down
-            let sorted = devices.sorted { ($0.charging ? 1 : 0, $0.percent, $0.name) < ($1.charging ? 1 : 0, $1.percent, $1.name) }
-            for d in sorted {
-                let i = NSMenuItem()
-                i.view = HostedRow(DeviceRow(device: d, status: statusLine(d)))
-                i.title = d.name
+            for d in sortedDevices {
+                // the row is the control: click a device to keep it in the menu bar, click it again to let go
+                let i = action(d.name, #selector(toggleRowPin(_:)))
+                i.representedObject = d.id
+                configure(i, d, role: role(of: d))
+                if #available(macOS 14.0, *) {   // on 13 the tooltip holds the detail line
+                    i.toolTip = pinned == d.id ? "Click to show the lowest charge in the menu bar again"
+                                               : "Click to keep \(d.name) in the menu bar"
+                }
                 menu.addItem(i)
             }
         }
 
         menu.addItem(.separator())
-        let show = NSMenuItem(title: "Show in Menu Bar", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        let auto = action("Lowest Charge", #selector(pin(_:)))
-        auto.state = (pinned == nil || !devices.contains { $0.id == pinned }) ? .on : .off
-        sub.addItem(auto)
-        if !devices.isEmpty { sub.addItem(.separator()) }
-        for d in devices.sorted(by: { $0.name < $1.name }) {
-            let i = action(d.name, #selector(pin(_:)))
-            i.representedObject = d.id
-            i.state = pinned == d.id ? .on : .off
-            i.image = NSImage(systemSymbolName: d.kind.symbol, accessibilityDescription: nil)
-            sub.addItem(i)
+        if let p = pinned, devices.contains(where: { $0.id == p }) {
+            menu.addItem(action("Show Lowest Charge in Menu Bar", #selector(unpin)))
         }
-        show.submenu = sub
-        menu.addItem(show)
         menu.addItem(action("Bluetooth Settings…", #selector(openBluetoothSettings)))
 
+        // the app's own items
         menu.addItem(.separator())
+        if installing {
+            let i = NSMenuItem(title: "Installing Update…", action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        } else if let release = availableUpdate {
+            let i = action("Install Bluetooth Battery \(release.version)…", #selector(installAvailableUpdate))
+            if #available(macOS 14.0, *) { i.badge = .updates(count: 1) }
+            menu.addItem(i)
+        } else {
+            menu.addItem(action("Check for Updates…", #selector(checkForUpdatesNow)))
+        }
+        let auto = action("Check for Updates Automatically", #selector(toggleAutoCheck))
+        auto.state = checksAutomatically ? .on : .off
+        menu.addItem(auto)
         let login = action("Open at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
@@ -631,8 +845,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return i
     }
 
-    @objc func pin(_ sender: NSMenuItem) {
-        pinned = sender.representedObject as? String
+    @objc func toggleRowPin(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        pinned = pinned == id ? nil : id
+        updateButton()
+    }
+
+    @objc func unpin() {
+        pinned = nil
         updateButton()
     }
 
@@ -645,12 +865,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
             else { try SMAppService.mainApp.register() }
         } catch {
-            let a = NSAlert()
-            a.messageText = "Couldn't change Open at Login"
-            a.informativeText = "\(error.localizedDescription) You can also change it in System Settings → General → Login Items."
-            NSApp.activate(ignoringOtherApps: true)
-            a.runModal()
+            alert("Couldn't Change Open at Login",
+                  "\(error.localizedDescription) You can also change it in System Settings → General → Login Items.")
         }
+    }
+
+    // MARK: Updates
+
+    @objc func toggleAutoCheck() {
+        checksAutomatically.toggle()
+        if checksAutomatically { autoCheckForUpdates() }
+    }
+
+    func autoCheckForUpdates() {
+        guard checksAutomatically, !installing else { return }
+        let last = UserDefaults.standard.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
+        guard Date().timeIntervalSince(last) > 23 * 3600 else { return }
+        // Quiet on purpose: a found update shows up in the menu with a badge, never as an alert
+        Updater.check { [weak self] result in
+            guard let self, case .success(let release) = result else { return }
+            self.checked(release)
+        }
+    }
+
+    private func checked(_ release: Release?) {
+        UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
+        availableUpdate = release
+        updateButton()
+    }
+
+    /// From the menu: you asked, so say what was found either way.
+    @objc func checkForUpdatesNow() {
+        Updater.check { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.alert("Couldn't Check for Updates", error.localizedDescription)
+            case .success(let release):
+                self.checked(release)
+                if release == nil {
+                    self.alert("Bluetooth Battery Is Up to Date", "You have the latest version, \(Updater.currentVersion).")
+                } else {
+                    self.installAvailableUpdate()
+                }
+            }
+        }
+    }
+
+    /// Confirm with the release notes first.
+    @objc func installAvailableUpdate() {
+        guard let release = availableUpdate, !installing else { return }
+        let a = NSAlert()
+        a.messageText = "Install Bluetooth Battery \(release.version)?"
+        let notes = Updater.plainNotes(release.notes)
+        a.informativeText = (notes.isEmpty ? "" : notes + "\n\n") + "You have \(Updater.currentVersion)."
+        a.addButton(withTitle: "Install and Relaunch")
+        a.addButton(withTitle: "Not Now")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { install(release) }
+    }
+
+    func install(_ release: Release) {
+        installing = true
+        updateButton()
+        Updater.install(release) { [weak self] error in
+            guard let self else { return }
+            guard let error else { return Updater.relaunch() }
+            self.installing = false
+            self.updateButton()
+            let a = NSAlert()
+            a.messageText = "Couldn't Install Bluetooth Battery \(release.version)"
+            a.informativeText = error.localizedDescription
+            a.addButton(withTitle: "Open Download Page"); a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(release.pageURL) }
+        }
+    }
+
+    func alert(_ title: String, _ text: String) {
+        let a = NSAlert(); a.messageText = title; a.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
     }
 }
 
@@ -665,7 +960,7 @@ if CommandLine.arguments.contains("--dump") {
         let parts = d.parts.map { "\($0.label) \($0.percent)%" } + (d.batteryCase.map { ["Case \($0.percent)%"] } ?? [])
         print("\(d.id == pick?.id ? "▶︎" : " ") \(d.name) [\(d.kind.rawValue) → \(d.kind.symbol)] \(d.percent)%"
               + (d.charging ? " charging" : "") + (parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))")
-              + " — \(statusLine(d))")
+              + (statusLine(d).map { " — " + $0 } ?? ""))
     }
     exit(0)
 }

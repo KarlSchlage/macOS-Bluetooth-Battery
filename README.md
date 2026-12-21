@@ -13,10 +13,16 @@ The menu bar shows a small symbol for the device and its charge, for example ⌨
 
 Click it to see every connected device that reports a battery, lowest first:
 
+- Each device has its symbol, its charge, and under its name the time left: **Charging · full in about 40 min**, **About 3 h of use left** or **About 12 days left**. While it's still learning how fast a device drains, the line stays empty.
 - AirPods show each earbud and the case: `L 34 % · R 41 % · Case 56 %`
-- Under each device: **Charging · full in about 40 min**, **About 3 h of use left**, **About 12 days left**, or **Estimating time left…** while it's still learning.
-- **Show in Menu Bar** lets you pin one device instead of the lowest.
+- The device shown in the menu bar is marked. **Click a device** to keep it in the menu bar instead of the lowest one (it gets a pin); click it again, or choose **Show Lowest Charge in Menu Bar**, to go back.
 - **Open at Login** is on from the first launch; untick it in the menu.
+
+## Updates
+
+From version 1.2, Bluetooth Battery checks GitHub once a day for a new release. It never interrupts you: a new version shows up as **Install Bluetooth Battery X…** at the bottom of its menu, with a badge, and a small dot next to the percentage in the menu bar. Choose it to see what's new, then **Install and Relaunch**: it downloads the new version, checks it, replaces itself and restarts. To check yourself, choose **Check for Updates…**. To stop the daily check, untick **Check for Updates Automatically**.
+
+If you have 1.0 or 1.1, download 1.2 once by hand. Updates are automatic after that.
 
 ## Install
 
